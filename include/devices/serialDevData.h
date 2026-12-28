@@ -19,6 +19,7 @@ struct serialDevData_s
   serialDataRwTyp_e  rwDataTyp;
   uint8_t            rwDataLen;
   uint8_t            *rwData;
+  uint32_t           baudrate;
 };
 
 #endif

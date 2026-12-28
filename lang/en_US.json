@@ -1091,6 +1091,9 @@
     "271": {
         "label": "Maximum value exceeded (reference)"
     },
+    "273": {
+        "label": "Seplos BMS (V2) baud rate"
+    },
     "272": {
         "label": "Difference value monitoring"
     }

@@ -1089,6 +1089,9 @@
     "271": {
         "label": "Maximale waarde overschreden (referentie)"
     },
+    "273": {
+        "label": "Baudrate voor Seplos BMS (V2)"
+    },
     "272": {
         "label": "Verschilwaardebewaking"
     }

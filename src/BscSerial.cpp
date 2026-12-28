@@ -239,10 +239,15 @@ void BscSerial::setReadBmsFunktion(uint8_t u8_devNr, uint8_t funktionsTyp)
       break;
 
     case ID_SERIAL_DEVICE_SEPLOSBMS:
-      BSC_LOGI(TAG,"Set serial device %i: SEPLOS",u8_devNr);
-      setSerialBaudrate(u8_devNr, 19200);
+    {
+      const auto configured = WebSettings::getInt(ID_PARAM_SEPLOS_BAUDRATE, u8_devNr, DT_ID_PARAM_SEPLOS_BAUDRATE);
+      // Preserve the original speed for missing or invalid settings.
+      const int baudrate = configured == 9600 ? 9600 : 19200;
+      BSC_LOGI(TAG,"Set serial device %i: SEPLOS at %d baud", u8_devNr, baudrate);
+      setSerialBaudrate(u8_devNr, baudrate);
       serialDeviceData[u8_devNr].readBms = &SeplosBms_readBmsData;
       break;
+    }
 
     case ID_SERIAL_DEVICE_DALYBMS:
       BSC_LOGI(TAG,"Set serial device %i: DALY",u8_devNr);
@@ -511,6 +516,7 @@ void BscSerial::cyclicRun()
     *u8_pBmsFilterErrorCounter &= ~(0x80); //Fehlermerker des aktuellen Durchgangs löschen (bit 0)
     #ifndef UTEST_BMS_FILTER
     serialDevData_s devData;
+    devData.baudrate = serialDeviceData[serialDeviceNr].u32_baudrate;
     devData.bmsAdresse = dataDeviceAdresse;
     devData.dataMappingNr = i;
     devData.bo_writeData = false;

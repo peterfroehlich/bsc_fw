@@ -9,7 +9,7 @@
 #include "params_dt.h"
 #include "bscTime.h"
 
-#define BSC_SW_VERSION      "V0.7.17"
+#define BSC_SW_VERSION      "V0.7.17-seplos.1"
 
 static const char COMPILE_DATE_TIME[] = "";
 
@@ -463,6 +463,7 @@ enum serialDataRwTyp_e {BPN_NO_DATA, BPN_READ_SETTINGS, BPN_WRITE_READ_SETTINGS,
 #define ID_PARAM_INVERTER_LADESTROM_REDUZIEREN_BATTERYPACK 167
 
 #define ID_PARAM_MQTT_VTRIGGER_REMANENT 168
+#define ID_PARAM_SEPLOS_BAUDRATE 169
 
 
 

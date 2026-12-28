@@ -141,6 +141,8 @@ static void getDataFromBms(BscSerial *bscSerial, uint8_t address, uint8_t functi
 static bool recvAnswer(uint8_t *p_lRecvBytes)
 {
   uint8_t SMrecvState, u8_lRecvByte, u8_lRecvBytesCnt, u8_lRecvDataLen, u8_CyclesWithoutData;
+  // At 9600 baud a 255-byte 8N1 reply takes about 266 ms on the wire.
+  const uint32_t timeoutMs = mDevData->baudrate == 9600 ? 400 : 200;
   uint32_t u32_lStartTime=millis();
   SMrecvState=SEARCH_START;
   u8_lRecvBytesCnt=0;
@@ -151,7 +153,7 @@ static bool recvAnswer(uint8_t *p_lRecvBytes)
   for(;;)
   {
     //Timeout
-    if((millis()-u32_lStartTime)>200)
+    if((millis()-u32_lStartTime)>timeoutMs)
     {
 
       #ifndef UTEST_RESTAPI

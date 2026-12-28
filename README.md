@@ -167,7 +167,7 @@ For more information see the documentation in the section [Supported BMS](https:
 - JBD (Jiabaida)
 - JK
 - JK Inverter [1]
-- Seplos
+- Seplos (V2, [configurable baud rate](doc/seplos-baud.md))
 - Seplos V3 [1]
 - DALY
 - Sylcin [1]
