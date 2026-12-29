@@ -9,7 +9,7 @@
 #include "params_dt.h"
 #include "bscTime.h"
 
-#define BSC_SW_VERSION      "V0.7.17-seplos.1"
+#define BSC_SW_VERSION      "V0.7.17-seplos.2"
 
 static const char COMPILE_DATE_TIME[] = "";
 

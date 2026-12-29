@@ -4,6 +4,7 @@
 // https://opensource.org/licenses/MIT
 
 #include "devices/SeplosBms.h"
+#include "devices/SeplosFrame.h"
 #include "BscSerial.h"
 #include "BmsData.h"
 #include "mqtt_t.h"
@@ -12,9 +13,7 @@
 static const char *TAG = "SEPLOS_BMS";
 
 static Stream *mPort;
-static uint8_t u8_mTxEnRS485pin, u8_mCountOfPacks, u8_mDevNr;
-
-enum SM_readData {SEARCH_START, SEARCH_END};
+static uint8_t u8_mDevNr;
 
 //
 static float    f_mTotalVoltageOld=0xFFFF;
@@ -25,7 +24,7 @@ static uint16_t u16_mRecvBytesLastMsg=0; //for debug
 
 //
 static void      getDataFromBms(BscSerial *bscSerial, uint8_t address, uint8_t function);
-static bool      recvAnswer(uint8_t * t_outMessage);
+static bool      recvAnswer(uint8_t *out, uint8_t command, uint8_t expectedCells);
 static bool      parseMessage(uint8_t * t_message, uint8_t address);
 static void      parseMessage_Alarms(uint8_t * t_message, uint8_t address);
 
@@ -33,7 +32,6 @@ uint8_t         convertAsciiHexToByte(char a, char b);
 static char     convertByteToAsciiHex(uint8_t v);
 void            convertByteToAsciiHex(uint8_t *dest, uint8_t *data, size_t length);
 uint16_t        lCrc(const uint16_t len);
-static bool     checkCrc(uint8_t *recvMsg, uint8_t u8_lRecvBytesCnt);
 static uint16_t calcCrc(uint8_t *data, const uint16_t i16_lLen);
 
 static serialDevData_s *mDevData;
@@ -42,44 +40,30 @@ static serialDevData_s *mDevData;
 // devNr=serialPortNumber
 bool SeplosBms_readBmsData(BscSerial *bscSerial, Stream *port, uint8_t devNr, serialDevData_s *devData)
 {
-  bool ret = true;
   mDevData = devData;
   mPort = port;
   u8_mDevNr = devNr;
-  uint8_t response[SEPLOSBMS_MAX_ANSWER_LEN];
+  // The serial task polls one device at a time. Keep both buffers off its stack.
+  static uint8_t response[SEPLOSBMS_MAX_ANSWER_LEN];
+  static uint8_t alarmResponse[SEPLOSBMS_MAX_ANSWER_LEN];
+  const uint8_t address = devData->bmsAdresse;
+  const uint8_t mapping = devData->dataMappingNr;
 
-  uint8_t u8_lSeplosAdr = devData->bmsAdresse;
-  uint8_t u8_lSeplosAdrBmsData = devData->dataMappingNr;
-
-  #ifdef SEPLOS_DEBUG
-  BSC_LOGI(TAG,"SeplosBms_readBmsData() devNr=%i, readFromAdr=%i, BmsDataAdr=%i, CountOfPacks=%i",u8_mDevNr,u8_lSeplosAdr,u8_lSeplosAdrBmsData,u8_mCountOfPacks);
-  #endif
-
-  getDataFromBms(bscSerial, u8_lSeplosAdr, 0x42);
-  if(recvAnswer(response))
+  getDataFromBms(bscSerial, address, seplos::telemetry);
+  bool ret = recvAnswer(response, seplos::telemetry, 0);
+  if (ret)
   {
-    ret = parseMessage(response, u8_lSeplosAdrBmsData);
-
-    //mqtt
-    mqttPublish(MQTT_TOPIC_DATA_DEVICE, u8_lSeplosAdrBmsData, MQTT_TOPIC2_TOTAL_VOLTAGE, -1, getBmsTotalVoltage(u8_lSeplosAdrBmsData));
-    mqttPublish(MQTT_TOPIC_DATA_DEVICE, u8_lSeplosAdrBmsData, MQTT_TOPIC2_TOTAL_CURRENT, -1, getBmsTotalCurrent(u8_lSeplosAdrBmsData));
-  }
-  else
-  {
-    ret=false;
+    getDataFromBms(bscSerial, address, seplos::alarms);
+    ret = recvAnswer(alarmResponse, seplos::alarms, seplos::byteAt(response, 8));
   }
 
-  if(ret==true)
+  // A failed poll must not overwrite previously accepted data or publish MQTT.
+  if (ret) ret = parseMessage(response, mapping);
+  if (ret)
   {
-    getDataFromBms(bscSerial, u8_lSeplosAdr, 0x44); //Alarms
-    if(recvAnswer(response))
-    {
-      parseMessage_Alarms(response, u8_lSeplosAdrBmsData);
-    }
-    else
-    {
-      ret=false;
-    }
+    parseMessage_Alarms(alarmResponse, mapping);
+    mqttPublish(MQTT_TOPIC_DATA_DEVICE, mapping, MQTT_TOPIC2_TOTAL_VOLTAGE, -1, getBmsTotalVoltage(mapping));
+    mqttPublish(MQTT_TOPIC_DATA_DEVICE, mapping, MQTT_TOPIC2_TOTAL_CURRENT, -1, getBmsTotalCurrent(mapping));
   }
 
   vTaskDelay(pdMS_TO_TICKS(25));
@@ -133,113 +117,53 @@ static void getDataFromBms(BscSerial *bscSerial, uint8_t address, uint8_t functi
   #endif
 
 
-  //TX
+  // Replies carry no transaction ID. Discard bytes queued before this request.
+  for (int pending = mPort->available(); pending > 0; --pending) mPort->read();
   bscSerial->sendSerialData(mPort, u8_mDevNr, u8_lSendData, 20);
 }
 
 
-static bool recvAnswer(uint8_t *p_lRecvBytes)
+static bool recvAnswer(uint8_t *out, uint8_t command, uint8_t expectedCells)
 {
-  uint8_t SMrecvState, u8_lRecvByte, u8_lRecvBytesCnt, u8_lRecvDataLen, u8_CyclesWithoutData;
-  // At 9600 baud a 255-byte 8N1 reply takes about 266 ms on the wire.
   const uint32_t timeoutMs = mDevData->baudrate == 9600 ? 400 : 200;
-  uint32_t u32_lStartTime=millis();
-  SMrecvState=SEARCH_START;
-  u8_lRecvBytesCnt=0;
-  u8_lRecvDataLen=0xFF;
-  u8_CyclesWithoutData=0;
-  bool bo_lDataComplete=false;
-
-  for(;;)
+  const uint32_t start = millis();
+  const uint8_t address = mDevData->bmsAdresse;
+  seplos::Receiver rx(out, SEPLOSBMS_MAX_ANSWER_LEN);
+  unsigned bytes = 0;
+  unsigned rejected = 0;
+  static uint32_t lastSample[MUBER_OF_DATA_DEVICES][2] = {};
+  uint32_t &sample = lastSample[mDevData->dataMappingNr][command == seplos::alarms];
+  while (millis() - start < timeoutMs)
   {
-    //Timeout
-    if((millis()-u32_lStartTime)>timeoutMs)
+    const int c = mPort->read();
+    if (c < 0)
     {
-
-      #ifndef UTEST_RESTAPI
-      BSC_LOGE2(TAG,"Timeout: Serial=%i, u8_lRecvDataLen=%i, u8_lRecvBytesCnt=%i", u8_mDevNr, u8_lRecvDataLen, u8_lRecvBytesCnt);
-      #endif
-      #ifdef SEPLOS_DEBUG
-      String recvBytes="";
-      for(uint8_t x=0;x<u8_lRecvBytesCnt;x++)
-      {
-        recvBytes+="0x";
-        recvBytes+=String(p_lRecvBytes[x],16);
-        recvBytes+=" ";
-      }
-      BSC_LOGD(TAG,"Timeout: RecvBytes=%i: %s",u8_lRecvBytesCnt, recvBytes.c_str());
-      #endif
-      return false;
+      vTaskDelay(1);
+      continue;
     }
-
-    //Überprüfen ob Zeichen verfügbar
-    if (mPort->available() > 0)
+    ++bytes;
+    if (!rx.feed(c, address, command, expectedCells)) continue;
+    // Bound flash log traffic. Full frame dumps require an explicit debug build.
+    if (!sample || start - sample >= 60000)
     {
-      u8_lRecvByte = mPort->read();
-
-      switch (SMrecvState)
-      {
-        case SEARCH_START:
-          if (u8_lRecvByte == 0x7E)
-          {
-            SMrecvState=SEARCH_END;
-          }
-          break;
-
-        case SEARCH_END:
-          p_lRecvBytes[u8_lRecvBytesCnt]=u8_lRecvByte;
-          if(u8_lRecvByte == 0x0D)
-          {
-            bo_lDataComplete=true;
-            break;
-          }
-
-          u8_lRecvBytesCnt++;
-          break;
-
-        default:
-          break;
-      }
-      u8_CyclesWithoutData=0;
+      sample = start;
+      BSC_LOGI(TAG, "RX port=%u address=%u request=%02X %s chars=%u", u8_mDevNr, address,
+               command, rx.reason ? rx.reason : "accepted", unsigned(rx.size));
     }
-    else if (u8_lRecvBytesCnt==0) vTaskDelay(pdMS_TO_TICKS(10)); // Wenn noch keine Daten empfangen wurden, dann setze den Task 10ms aus
-    else if (u8_lRecvBytesCnt>0 && u8_CyclesWithoutData>10) vTaskDelay(pdMS_TO_TICKS(10)); // Wenn trotz empfangenen Daten 10ms wieder nichts empfangen wurde, dann setze den Task 10ms aus
-    else // Wenn in diesem Zyklus keine Daten Empfangen wurde, dann setze den Task 1ms aus
+    #ifdef SEPLOS_DEBUG
+    BSC_LOGI(TAG, "RX %.*s", int(rx.size), (const char *)out);
+    #endif
+    if (rx.reason)
     {
-      u8_CyclesWithoutData++;
-      vTaskDelay(pdMS_TO_TICKS(1));
+      ++rejected;
+      continue;
     }
-
-    if(bo_lDataComplete) break; //Recv Pakage complete
-    if(u8_lRecvBytesCnt>=SEPLOSBMS_MAX_ANSWER_LEN) return false; //Answer too long!
+    if (command == seplos::telemetry) u16_mRecvBytesLastMsg = rx.size;
+    return true;
   }
-  u16_mRecvBytesLastMsg=u8_lRecvBytesCnt; //for debug
-
-  #ifdef SEPLOS_DEBUG
-  BSC_LOGD(TAG,"RecvBytes=%i",u8_lRecvBytesCnt);
-  String recvBytes="";
-  uint8_t u8_logByteCount=0;
-  for(uint8_t x=0;x<u8_lRecvBytesCnt;x++)
-  {
-    u8_logByteCount++;
-    recvBytes+="0x";
-    recvBytes+=String(p_lRecvBytes[x],16);
-    recvBytes+=" ";
-    if(u8_logByteCount==20)
-    {
-      BSC_LOGD(TAG,"%s",recvBytes.c_str());
-      recvBytes="";
-      u8_logByteCount=0;
-    }
-  }
-  BSC_LOGD(TAG,"%s",recvBytes.c_str());
-  //log_print_buf(p_lRecvBytes, u8_lRecvBytesCnt);
-  #endif
-
-  //Überprüfe Cheksum
-  if(!checkCrc(p_lRecvBytes,u8_lRecvBytesCnt))return false;
-
-  return true;
+  BSC_LOGE(TAG, "port=%u address=%u request=%02X timeout bytes=%u rejected=%u last=%s",
+           u8_mDevNr, address, command, bytes, rejected, bytes ? rx.reason : "no bytes");
+  return false;
 }
 
 
@@ -288,7 +212,7 @@ static bool parseMessage(uint8_t * t_message, uint8_t address)
   uint8_t  u8_lZellNumberMinVoltage = 0;
   uint8_t  u8_lZellNumberMaxVoltage = 0;
 
-  uint16_t u16_lCellSum = 0;
+  uint32_t cellSum = 0;
 
   uint16_t u16_lCellLow = 0xFFFF;
   uint16_t u16_lCellHigh = 0x0;
@@ -329,7 +253,7 @@ static bool parseMessage(uint8_t * t_message, uint8_t address)
     u16_lZellVoltage = get16bitFromMsg(9+(i*2));
     setBmsCellVoltage(address,i, (float)(u16_lZellVoltage));
 
-    u16_lCellSum+=u16_lZellVoltage;
+    cellSum+=u16_lZellVoltage;
 
     if(u16_lZellVoltage>u16_lCellHigh)
     {
@@ -351,7 +275,7 @@ static bool parseMessage(uint8_t * t_message, uint8_t address)
   setBmsMinCellVoltage(address, u16_lCellLow);
   setBmsMaxVoltageCellNumber(address, u8_lZellNumberMaxVoltage);
   setBmsMinVoltageCellNumber(address, u8_lZellNumberMinVoltage);
-  setBmsAvgVoltage(address, (float)(u16_lCellSum/u8_lNumOfCells));
+  setBmsAvgVoltage(address, (float)(cellSum/u8_lNumOfCells));
   setBmsMaxCellDifferenceVoltage(address,(float)(u16_lZellDifferenceVoltage));
 
 
@@ -665,7 +589,7 @@ static void parseMessage_Alarms(uint8_t * t_message, uint8_t address)
   // <-: 7E 32 30 30 30 34 36 30 30 38 30 36 32 30 30 30 31 31 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 36 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 31 34 30 30 30 30 30 30 30 30 30 30 30 30 30 33 30 30 30 30 30 31 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 31 45 42 33 32 0D Response Ok
 
 
-  uint8_t  u8_dataLen = convertAsciiHexToByte(t_message[10], t_message[11]); //5
+  const size_t firstEvent = 19 + seplos::byteAt(t_message, 8);
   uint32_t u32_alarm = 0;
   uint32_t u32_warnings = 0;
   boolean  bo_lValue=false;
@@ -689,19 +613,19 @@ static void parseMessage_Alarms(uint8_t * t_message, uint8_t address)
   #define BMS_ERR_STATUS_RESERVED2     16384  - //bit14 Reserved
   #define BMS_ERR_STATUS_RESERVED3     32768  - //bit15 Reserved */
 
-  for (uint8_t i = 70; i < u8_dataLen+14; i+=2) //14=offset
+  for (unsigned event = 0; event < 8; ++event)
   {
-    uint8_t u8_lByte = convertAsciiHexToByte(t_message[i], t_message[i+1]);
+    uint8_t u8_lByte = seplos::byteAt(t_message, firstEvent + event);
 
-    switch (i)
+    switch (event)
     {
       //  35    Alarm event 1
-      case 70: //35*2
+      case 0:
         if (u8_lByte > 0) u32_alarm |= BMS_ERR_STATUS_AFE_ERROR; //?
         break;
 
       //  36    Alarm event 2
-      case 72:
+      case 1:
         if ((u8_lByte & 0x1) == 0x1) u32_warnings |= BMS_ERR_STATUS_CELL_OVP;         // Monomer high voltage alarm (Warning)
         if ((u8_lByte & 0x2) == 0x2) u32_alarm |= BMS_ERR_STATUS_CELL_OVP;         // Monomer overvoltage protection (Alarm)
         if ((u8_lByte & 0x4) == 0x4) u32_warnings |= BMS_ERR_STATUS_CELL_UVP;         // Monomer low voltage alarm (Warning)
@@ -713,7 +637,7 @@ static void parseMessage_Alarms(uint8_t * t_message, uint8_t address)
         break;
 
       //  37    Alarm event 3
-      case 74:
+      case 2:
         if ((u8_lByte & 0x1) == 0x1) u32_warnings |= BMS_ERR_STATUS_CHG_OTP;   // Warning
         if ((u8_lByte & 0x2) == 0x2) u32_alarm |= BMS_ERR_STATUS_CHG_OTP;      // Alarm
         if ((u8_lByte & 0x4) == 0x4) u32_warnings |= BMS_ERR_STATUS_CHG_UTP;   // Warning
@@ -725,7 +649,7 @@ static void parseMessage_Alarms(uint8_t * t_message, uint8_t address)
         break;
 
       //  38    Alarm event 4
-      case 76:
+      case 3:
         if ((u8_lByte & 0x1) > 0) u32_warnings |= BMS_ERR_STATUS_AFE_ERROR;    // Warning
         if ((u8_lByte & 0x2) > 0) u32_alarm |= BMS_ERR_STATUS_AFE_ERROR;       // Alarm
         if ((u8_lByte & 0x4) > 0) u32_warnings |= BMS_ERR_STATUS_AFE_ERROR;    // Warning
@@ -737,7 +661,7 @@ static void parseMessage_Alarms(uint8_t * t_message, uint8_t address)
         break;
 
       //  39    Alarm event 5
-      case 78:
+      case 4:
         if ((u8_lByte & 0x1) == 0x1) u32_warnings |= BMS_ERR_STATUS_CHG_OCP;    // Warning
         if ((u8_lByte & 0x2) == 0x2) u32_alarm |= BMS_ERR_STATUS_CHG_OCP;
         if ((u8_lByte & 0x4) == 0x4) u32_warnings |= BMS_ERR_STATUS_DSG_OCP;    // Warning
@@ -749,7 +673,7 @@ static void parseMessage_Alarms(uint8_t * t_message, uint8_t address)
         break;
 
       //  40    Alarm event 6
-      case 80:
+      case 5:
         if ((u8_lByte & 0x1) > 0) u32_alarm |= BMS_ERR_STATUS_AFE_ERROR;
         if ((u8_lByte & 0x2) > 0) u32_warnings |= BMS_ERR_STATUS_AFE_ERROR;    // Warning
         if ((u8_lByte & 0x4) > 0) u32_warnings |= BMS_ERR_STATUS_AFE_ERROR;    // Warning
@@ -761,7 +685,7 @@ static void parseMessage_Alarms(uint8_t * t_message, uint8_t address)
         break;
 
       //  41    On-off state - Flag bit information (1: on, 0: off)
-      case 82:
+      case 6:
         // 0 Discharge switch state
         bo_lValue=false;
         if ((u8_lByte & 0x1) == 0x1) bo_lValue=true;
@@ -775,8 +699,8 @@ static void parseMessage_Alarms(uint8_t * t_message, uint8_t address)
 
       //  42    Equilibrium state 1
       //  43    Equilibrium state 2
-      case 84:
-        u8_lByte = convertAsciiHexToByte(t_message[i+2], t_message[i+3]); // 86
+      case 7:
+        u8_lByte |= seplos::byteAt(t_message, firstEvent + 8);
 
         if(u8_lByte > 0) setBmsIsBalancingActive(address, true);
         else setBmsIsBalancingActive(address, false);
@@ -825,22 +749,6 @@ uint16_t lCrc(const uint16_t len)
   u16_lLcrc = ~(u16_lLcrc % 16) + 1;
 
   return (u16_lLcrc<<12) + len;  // 4 byte checksum + 12 bytes length
-}
-
-
-static bool checkCrc(uint8_t *recvMsg, uint8_t u8_lRecvBytesCnt)
-{
-  uint16_t u16_lCrc = calcCrc(recvMsg, u8_lRecvBytesCnt-4);
- 	uint16_t u16_lRemoteCrc = (uint16_t)convertAsciiHexToByte(recvMsg[u8_lRecvBytesCnt-2], recvMsg[u8_lRecvBytesCnt-1]) |
-    (uint16_t)(convertAsciiHexToByte(recvMsg[u8_lRecvBytesCnt-4], recvMsg[u8_lRecvBytesCnt-3]))<<8;
-
-  if (u16_lCrc != u16_lRemoteCrc)
-  {
-    BSC_LOGE(TAG, "CRC failed: %04X != %04X", u16_lCrc, u16_lRemoteCrc);
-    return false;
-  }
-
-  return true;
 }
 
 

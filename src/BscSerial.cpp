@@ -588,7 +588,9 @@ void BscSerial::cyclicRun()
     else
     {
       //#ifndef UTEST_RESTAPI
-      if(u8_lReason == 1 && millis() - getBmsLastDataMillis(i) > 2000) {
+      // The Seplos driver reports timeouts and frame rejection reasons itself.
+      if(u8_lReason == 1 && serialDeviceData[serialDeviceNr].readBms != &SeplosBms_readBmsData &&
+         millis() - getBmsLastDataMillis(i) > 2000) {
         BSC_LOGE(TAG,"ERROR: device=%i, reason=%s",i,"Checksum wrong");
       }
       else if(u8_lReason == 2) {
